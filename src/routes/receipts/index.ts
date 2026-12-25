@@ -9,22 +9,31 @@ import confirmLinkRoute from "./confirmLink";
 import { matchingService } from "../../services/matching/matching.service";
 import { normalizeMerchant } from "../../shared/services/normalizeMerchant";
 
+import cloudinary from "../../lib/cloudinary";
+import { getReceiptStorageType } from "../../lib/receiptStorage";
+
 const router = Router();
 const USER_ID = "demo-user";
 
 const userUploadDir = path.join(process.cwd(), "uploads", USER_ID);
 fs.mkdirSync(userUploadDir, { recursive: true });
 
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, userUploadDir),
-  filename: (req, file, cb) => {
-    const unique = Date.now() + "-" + Math.round(Math.random() * 1e9);
-    const ext = path.extname(file.originalname);
-    cb(null, unique + ext);
-  },
+// Smart upload: bestand in geheugen
+const smartUpload = multer({
+  storage: multer.memoryStorage(),
 });
 
-const upload = multer({ storage });
+// Bulk upload: bestand lokaal opslaan
+const bulkUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, userUploadDir),
+    filename: (req, file, cb) => {
+      const unique = Date.now() + "-" + Math.round(Math.random() * 1e9);
+      const ext = path.extname(file.originalname);
+      cb(null, unique + ext);
+    },
+  }),
+});
 
 type ReceiptRecord = {
   id: number;
@@ -130,6 +139,17 @@ router.get("/:id/file", async (req: Request, res: Response) => {
     const receipt = result.rows[0] as ReceiptRecord | undefined;
 
     if (!receipt) return res.status(404).json({ error: "Receipt not found" });
+    // Controleer waar de bon is opgeslagen
+    const storageType = getReceiptStorageType(receipt.filename);
+
+    if (storageType === "cloudinary") {
+      const imageUrl = cloudinary.url(receipt.filename, {
+        secure: true,
+        resource_type: "image",
+      });
+
+      return res.redirect(imageUrl);
+    }
 
     const filePath = path.join(userUploadDir, receipt.filename);
     if (!fs.existsSync(filePath))
@@ -153,7 +173,7 @@ router.get("/:id/file", async (req: Request, res: Response) => {
 // ------------------------------------------------------------
 router.post(
   "/upload-bulk",
-  upload.array("files", 20),
+  bulkUpload.array("files", 20),
   async (req: Request, res: Response) => {
     const files = req.files as Express.Multer.File[];
 
@@ -204,7 +224,7 @@ router.post(
 // ------------------------------------------------------------
 // POST /receipts/upload/smart → SLIMME UPLOAD
 // ------------------------------------------------------------
-router.post("/upload/smart", upload.single("file"), smartUploadReceipt);
+router.post("/upload/smart", smartUpload.single("file"), smartUploadReceipt);
 
 // ------------------------------------------------------------
 // DELETE /receipts/:id
@@ -264,21 +284,31 @@ router.delete("/:id", async (req: Request, res: Response) => {
     await client.query("COMMIT");
     transactionActive = false;
 
-    // Bepaal het juiste bestandspad
-
-    const filename = path.basename(receipt.filename);
-    const filePath = path.join(userUploadDir, filename);
-
-    // Verwijder het bestand na een sussesvolle databasecommit
+    // Bepaal waar de bon is opgeslagen
+    const storageType = getReceiptStorageType(receipt.filename);
 
     try {
-      await fs.promises.unlink(filePath);
-    } catch (fileError) {
-      if ((fileError as NodeJS.ErrnoException).code === "ENOENT") {
-        // Bestand bestaat niet meer: geen probleem
-        console.log("Receipt file already missing:", filename);
+      if (storageType === "cloudinary") {
+        // Verwijder afbeelding uit Cloudinary
+        const result = await cloudinary.uploader.destroy(receipt.filename, {
+          resource_type: "image",
+        });
+
+        console.log("Cloudinary deletion result:", result);
       } else {
-        // Andere bestandsfouten afzonderlijk registreren
+        // Verwijder lokaal opgeslagen afbeelding
+        const filename = path.basename(receipt.filename);
+        const filePath = path.join(userUploadDir, filename);
+
+        await fs.promises.unlink(filePath);
+      }
+    } catch (fileError) {
+      if (
+        storageType === "local" &&
+        (fileError as NodeJS.ErrnoException).code === "ENOENT"
+      ) {
+        console.log("Receipt file already missing:", receipt.filename);
+      } else {
         console.error("Failed to delete receipt file:", fileError);
       }
     }

@@ -26,7 +26,7 @@ import receiptsRouter from "./routes/receipts";
 import itemRoutes from "./routes/items";
 import merchantCategoryRoute from "./routes/merchant-categories";
 import { aiPdfExtractRouter } from "./routes/ai/aiPdfextract";
-import smartUploadReceipt from "./routes/receipts/upload";
+
 import monthRouter from "./routes/month";
 
 import archiveRoutes from "./routes/receipts/archive";
@@ -169,7 +169,7 @@ async function startServer() {
   app.use("/api/merchant-categories", merchantCategoryRoute);
   app.use("/api/receipts", archiveRoutes);
   app.use("/debug", debugRouter);
-  app.post("/api/receipts/upload", smartUploadReceipt);
+
   app.use("/api/summary", summaryRouter);
   app.use("/api/month", monthRouter);
   app.use(errorHandler);

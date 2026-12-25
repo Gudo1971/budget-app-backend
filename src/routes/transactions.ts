@@ -4,7 +4,8 @@ import { transactionService } from "../services/transactions/transactions.servic
 import { resolveCategory } from "../services/categories/resolveCategory";
 import { resolveMerchantMemory } from "../services/merchantMemory/service/resolveMerchantMemory";
 import { normalizeMerchant } from "../shared/services/normalizeMerchant";
-
+import cloudinary from "@backend/lib/cloudinary";
+import { getReceiptStorageType } from "@backend/lib/receiptStorage";
 const router = Router();
 console.log("🚀 transactions router loaded");
 
@@ -28,7 +29,13 @@ function mapTransaction(row: any) {
     recurring: row.recurring === 1 || row.recurring === true,
     receipt: row.receipt_id
       ? {
-          url: `http://localhost:3001/uploads/${row.receipt_filename}`,
+          url:
+            getReceiptStorageType(row.receipt_filename) === "cloudinary"
+              ? cloudinary.url(row.receipt_filename, {
+                  secure: true,
+                  resource_type: "image",
+                })
+              : `http://localhost:3001/uploads/${row.receipt_filename}`,
           thumbnail: null,
           aiResult: row.receipt_ai_result
             ? JSON.parse(row.receipt_ai_result)
