@@ -3,6 +3,7 @@ import { pool } from "../lib/db";
 import { transactionService } from "../services/transactions/transactions.service";
 import { resolveCategory } from "../services/categories/resolveCategory";
 import { resolveMerchantMemory } from "../services/merchantMemory/service/resolveMerchantMemory";
+import { setManualMerchantCategory } from "../services/merchantMemory/service/merchantMemory.service";
 import { normalizeMerchant } from "../shared/services/normalizeMerchant";
 import cloudinary from "@backend/lib/cloudinary";
 import { getReceiptStorageType } from "@backend/lib/receiptStorage";
@@ -144,24 +145,75 @@ router.post("/from-extracted", async (req, res) => {
 
 // ⭐ PATCH: Update category
 router.patch("/:id", async (req, res) => {
+  const id = Number(req.params.id);
+  const { category_id, remember_merchant = false } = req.body ?? {};
+  const categoryId =
+    typeof category_id === "string" && /^\d+$/.test(category_id)
+      ? Number(category_id)
+      : category_id;
+
+  if (
+    !Number.isSafeInteger(id) ||
+    id <= 0 ||
+    !Number.isSafeInteger(categoryId) ||
+    categoryId <= 0 ||
+    typeof remember_merchant !== "boolean"
+  ) {
+    return res.status(400).json({ error: "Invalid transaction or category" });
+  }
+
   try {
-    const { id } = req.params;
-    const { category_id } = req.body;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
 
-    if (!category_id) {
-      return res.status(400).json({ error: "Missing category_id" });
+      const transaction = await client.query<{
+        user_id: string;
+        merchant: string | null;
+      }>(
+        "SELECT user_id, merchant FROM transactions WHERE id = $1 FOR UPDATE",
+        [id],
+      );
+
+      if (transaction.rowCount === 0) {
+        await client.query("ROLLBACK");
+        return res.status(404).json({ error: "Transaction not found" });
+      }
+
+      const { user_id, merchant } = transaction.rows[0];
+      const category = await client.query(
+        "SELECT 1 FROM categories WHERE id = $1 AND user_id = $2",
+        [categoryId, user_id],
+      );
+
+      if (category.rowCount === 0) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: "Category not found for user" });
+      }
+
+      await client.query(
+        "UPDATE transactions SET category_id = $1 WHERE id = $2",
+        [categoryId, id],
+      );
+
+      const merchantMemoryUpdated =
+        remember_merchant && merchant
+          ? await setManualMerchantCategory(
+              client,
+              user_id,
+              merchant,
+              categoryId,
+            )
+          : false;
+
+      await client.query("COMMIT");
+      return res.json({ success: true, merchantMemoryUpdated });
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
     }
-
-    await pool.query(
-      `
-      UPDATE transactions
-      SET category_id = $1
-      WHERE id = $2
-      `,
-      [category_id, id],
-    );
-
-    res.json({ success: true });
   } catch (error) {
     console.error("Error updating transaction:", error);
     res.status(500).json({ error: "Failed to update transaction" });
