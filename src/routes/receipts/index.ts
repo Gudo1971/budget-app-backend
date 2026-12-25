@@ -211,9 +211,15 @@ router.post("/upload/smart", upload.single("file"), smartUploadReceipt);
 // ------------------------------------------------------------
 router.delete("/:id", async (req: Request, res: Response) => {
   const { id } = req.params;
+  let client;
+  let transactionActive = false;
 
   try {
-    const result = await pool.query(
+    client = await pool.connect();
+    await client.query("BEGIN");
+    transactionActive = true;
+
+    const result = await client.query(
       `
       SELECT 
         id, 
@@ -232,23 +238,64 @@ router.delete("/:id", async (req: Request, res: Response) => {
 
     const receipt = result.rows[0] as ReceiptRecord | undefined;
 
-    if (!receipt) return res.status(404).json({ error: "Receipt not found" });
+    if (!receipt) {
+      await client.query("ROLLBACK");
+      transactionActive = false;
 
-    const filePath = path.join(userUploadDir, receipt.filename);
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      return res.status(404).json({ error: "Receipt not found" });
+    }
+    await client.query(
+      `
+      UPDATE transactions
+      SET receipt_id = NULL
+      WHERE receipt_id = $1
+        AND user_id =$2
+      `,
+      [id, USER_ID],
+    );
 
-    await pool.query(
+    await client.query(
       `
       DELETE FROM receipts 
       WHERE id = $1 AND user_id = $2
       `,
       [id, USER_ID],
     );
+    await client.query("COMMIT");
+    transactionActive = false;
 
+    // Bepaal het juiste bestandspad
+
+    const filename = path.basename(receipt.filename);
+    const filePath = path.join(userUploadDir, filename);
+
+    // Verwijder het bestand na een sussesvolle databasecommit
+
+    try {
+      await fs.promises.unlink(filePath);
+    } catch (fileError) {
+      if ((fileError as NodeJS.ErrnoException).code === "ENOENT") {
+        // Bestand bestaat niet meer: geen probleem
+        console.log("Receipt file already missing:", filename);
+      } else {
+        // Andere bestandsfouten afzonderlijk registreren
+        console.error("Failed to delete receipt file:", fileError);
+      }
+    }
     res.json({ message: "Receipt deleted" });
   } catch (err) {
+    if (client && transactionActive) {
+      try {
+        await client.query("ROLLBACK");
+        transactionActive = false;
+      } catch (rollbackError) {
+        console.error("ROLLBACK failed:", rollbackError);
+      }
+    }
     console.error("DELETE /receipts/:id error:", err);
     res.status(500).json({ error: "Failed to delete receipt" });
+  } finally {
+    client?.release();
   }
 });
 
