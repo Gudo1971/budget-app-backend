@@ -1,5 +1,28 @@
 import { pool } from "../../../lib/db";
 import { normalizeMerchant } from "../../../shared/services/normalizeMerchant";
+import type { PoolClient } from "pg";
+
+export async function setManualMerchantCategory(
+  client: PoolClient,
+  userId: string,
+  merchant: string,
+  categoryId: number,
+): Promise<boolean> {
+  const norm = normalizeMerchant(merchant).key;
+  if (!norm || norm === "onbekend") return false;
+
+  await client.query(
+    `
+    INSERT INTO merchant_memory (user_id, merchant, category_id, confidence)
+    VALUES ($1, $2, $3, 1.0)
+    ON CONFLICT (user_id, merchant) DO UPDATE SET
+      category_id = EXCLUDED.category_id,
+      confidence = EXCLUDED.confidence
+    `,
+    [userId, norm, categoryId],
+  );
+  return true;
+}
 
 export async function getCategoryForMerchant(
   userId: string,

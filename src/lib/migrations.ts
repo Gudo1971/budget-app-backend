@@ -1,4 +1,5 @@
 import { pool } from "./db";
+import { synchronizeCategorySequenceSql } from "./categorySequence";
 
 /**
  * ✅ FUTURE-PROOF: Database migrations systeem
@@ -25,6 +26,11 @@ export const migrations: Migration[] = [
       -- Deze is al gedraaid via init-db-function.ts
       -- Future migrations komen hieronder
     `,
+  },
+  {
+    version: 2,
+    name: "synchronize_category_id_sequence",
+    up: synchronizeCategorySequenceSql,
   },
   // Voorbeeld van hoe je nieuwe migrations toevoegt:
   // {
