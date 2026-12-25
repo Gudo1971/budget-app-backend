@@ -64,7 +64,7 @@ router.get("/", async (req, res) => {
         t.id,
         t.receipt_id,
         t.amount,
-        t.transaction_date,
+        TO_CHAR(t.transaction_date, 'YYYY-MM-DD') AS transaction_date,
         t.merchant,
         t.description,
         t.category_id,
