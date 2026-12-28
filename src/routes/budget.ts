@@ -1,5 +1,12 @@
 import { Router } from "express";
 import { pool } from "../lib/db";
+import { validateBudgetAmount, validateBudgetMonth } from "../lib/budgetValidation";
+import {
+  assertBudgetLimit,
+  BudgetConflictError,
+  lockBudgetMonths,
+  withBudgetTransaction,
+} from "../lib/budgetLimits";
 
 const router = Router();
 
@@ -50,6 +57,8 @@ router.get("/", async (req, res) => {
 ------------------------------------------- */
 router.get("/:month", async (req, res) => {
   const { month } = req.params;
+  const error = validateBudgetMonth(month);
+  if (error) return res.status(400).json({ error });
 
   try {
     const result = await pool.query(
@@ -105,36 +114,46 @@ router.get("/:month", async (req, res) => {
    CREATE OR UPDATE BUDGET
 ------------------------------------------- */
 router.post("/", async (req, res) => {
-  const { month, total_budget, remaining } = req.body;
+  const { month, total_budget, remaining } = req.body ?? {};
+  const error =
+    validateBudgetMonth(month) ??
+    validateBudgetAmount(total_budget, "total_budget") ??
+    validateBudgetAmount(remaining, "remaining");
+  if (error) return res.status(400).json({ error });
 
   try {
-    await pool.query(
-      `
-      INSERT INTO budgets (month, total_budget, remaining)
-      VALUES ($1, $2, $3)
-      ON CONFLICT (month) DO UPDATE SET
-        total_budget = EXCLUDED.total_budget,
-        remaining = EXCLUDED.remaining
-      `,
-      [month, total_budget, remaining],
-    );
-
-    const result = await pool.query(
-      `
-      SELECT id, month, total_budget, remaining
-      FROM budgets
-      WHERE month = $1
-      `,
-      [month],
-    );
-
-    const budget = result.rows[0];
+    const budget = await withBudgetTransaction(async (client) => {
+      await lockBudgetMonths(client, [month]);
+      await assertBudgetLimit(client, month, total_budget);
+      await client.query(
+        `
+        INSERT INTO budgets (month, total_budget, remaining)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (month) DO UPDATE SET
+          total_budget = EXCLUDED.total_budget,
+          remaining = EXCLUDED.remaining
+        `,
+        [month, total_budget, remaining],
+      );
+      const result = await client.query(
+        `
+        SELECT id, month, total_budget, remaining
+        FROM budgets
+        WHERE month = $1
+        `,
+        [month],
+      );
+      return result.rows[0];
+    });
     res.json({
       ...budget,
       total_budget: parseFloat(budget.total_budget),
       remaining: parseFloat(budget.remaining),
     });
   } catch (err) {
+    if (err instanceof BudgetConflictError) {
+      return res.status(409).json({ error: err.message });
+    }
     console.error("POST /budget error:", err);
     res.status(500).json({ error: "Failed to create/update budget" });
   }
@@ -145,36 +164,47 @@ router.post("/", async (req, res) => {
 ------------------------------------------- */
 router.put("/:month", async (req, res) => {
   const { month } = req.params;
-  const { total_budget, remaining } = req.body;
+  const { month: bodyMonth, total_budget, remaining } = req.body ?? {};
+  const error =
+    validateBudgetMonth(month) ??
+    (bodyMonth === undefined ? null : validateBudgetMonth(bodyMonth)) ??
+    validateBudgetAmount(total_budget, "total_budget") ??
+    validateBudgetAmount(remaining, "remaining");
+  if (error) return res.status(400).json({ error });
 
   try {
-    await pool.query(
-      `
-      INSERT INTO budgets (month, total_budget, remaining)
-      VALUES ($1, $2, $3)
-      ON CONFLICT (month) DO UPDATE SET
-        total_budget = EXCLUDED.total_budget,
-        remaining = EXCLUDED.remaining
-      `,
-      [month, total_budget, remaining],
-    );
-
-    const result = await pool.query(
-      `
-      SELECT id, month, total_budget, remaining
-      FROM budgets
-      WHERE month = $1
-      `,
-      [month],
-    );
-
-    const budgetData = result.rows[0];
+    const budgetData = await withBudgetTransaction(async (client) => {
+      await lockBudgetMonths(client, [month]);
+      await assertBudgetLimit(client, month, total_budget);
+      await client.query(
+        `
+        INSERT INTO budgets (month, total_budget, remaining)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (month) DO UPDATE SET
+          total_budget = EXCLUDED.total_budget,
+          remaining = EXCLUDED.remaining
+        `,
+        [month, total_budget, remaining],
+      );
+      const result = await client.query(
+        `
+        SELECT id, month, total_budget, remaining
+        FROM budgets
+        WHERE month = $1
+        `,
+        [month],
+      );
+      return result.rows[0];
+    });
     res.json({
       ...budgetData,
       total_budget: parseFloat(budgetData.total_budget),
       remaining: parseFloat(budgetData.remaining),
     });
   } catch (err) {
+    if (err instanceof BudgetConflictError) {
+      return res.status(409).json({ error: err.message });
+    }
     console.error("PUT /budget error:", err);
     res.status(500).json({ error: "Failed to update budget" });
   }
@@ -185,59 +215,76 @@ router.put("/:month", async (req, res) => {
 ------------------------------------------- */
 router.post("/:month/distribute", async (req, res) => {
   const { month } = req.params;
-  const { rollover, savings } = req.body;
+  const { rollover, savings } = req.body ?? {};
+  const error =
+    validateBudgetMonth(month) ??
+    validateBudgetAmount(rollover, "rollover") ??
+    validateBudgetAmount(savings, "savings");
+  if (error) return res.status(400).json({ error });
+
+  const [year, m] = month.split("-");
+  const nextMonth =
+    Number(m) === 12
+      ? `${String(Number(year) + 1).padStart(4, "0")}-01`
+      : `${year}-${String(Number(m) + 1).padStart(2, "0")}`;
+  const nextMonthError = rollover > 0 ? validateBudgetMonth(nextMonth, "next month") : null;
 
   try {
-    const currentResult = await pool.query(
-      `SELECT * FROM budgets WHERE month = $1`,
-      [month],
-    );
+    const outcome = await withBudgetTransaction(async (client) => {
+      await lockBudgetMonths(
+        client,
+        rollover > 0 && !nextMonthError ? [month, nextMonth] : [month],
+      );
+      const currentResult = await client.query(
+        `SELECT * FROM budgets WHERE month = $1`,
+        [month],
+      );
+      if (!currentResult.rows[0]) return "not-found";
+      if (nextMonthError) return "invalid-next-month";
 
-    const current = currentResult.rows[0];
-    if (!current) {
+      if (rollover > 0) {
+        await assertBudgetLimit(client, nextMonth, rollover, true);
+        await client.query(
+          `
+          INSERT INTO budgets (month, total_budget, remaining)
+          VALUES ($1, $2, $2)
+          ON CONFLICT (month) DO UPDATE SET
+            total_budget = budgets.total_budget + EXCLUDED.total_budget,
+            remaining = budgets.remaining + EXCLUDED.remaining
+          `,
+          [nextMonth, rollover],
+        );
+      }
+      if (savings > 0) {
+        await client.query(
+          `
+          INSERT INTO savings (month, amount, source_month)
+          VALUES ($1, $2, $3)
+          `,
+          [month, savings, month],
+        );
+      }
+      await client.query(
+        `
+        UPDATE budgets
+        SET remaining = 0
+        WHERE month = $1
+        `,
+        [month],
+      );
+      return "success";
+    });
+    if (outcome === "not-found") {
       return res.status(404).json({ error: "Budget not found" });
     }
-
-    const [year, m] = month.split("-");
-    const nextMonth =
-      Number(m) === 12
-        ? `${Number(year) + 1}-01`
-        : `${year}-${String(Number(m) + 1).padStart(2, "0")}`;
-
-    if (rollover > 0) {
-      await pool.query(
-        `
-        INSERT INTO budgets (month, total_budget, remaining)
-        VALUES ($1, $2, $2)
-        ON CONFLICT (month) DO UPDATE SET
-          total_budget = budgets.total_budget + EXCLUDED.total_budget,
-          remaining = budgets.remaining + EXCLUDED.remaining
-        `,
-        [nextMonth, rollover],
-      );
+    if (outcome === "invalid-next-month") {
+      return res.status(400).json({ error: nextMonthError });
     }
-
-    if (savings > 0) {
-      await pool.query(
-        `
-        INSERT INTO savings (month, amount, source_month)
-        VALUES ($1, $2, $3)
-        `,
-        [month, savings, month],
-      );
-    }
-
-    await pool.query(
-      `
-      UPDATE budgets
-      SET remaining = 0
-      WHERE month = $1
-      `,
-      [month],
-    );
-
     res.json({ success: true });
   } catch (err) {
+    if (err instanceof BudgetConflictError) {
+      return res.status(409).json({ error: err.message });
+    }
     console.error("POST /budget/distribute error:", err);
     res.status(500).json({ error: "Failed to distribute remaining" });
   }
@@ -248,58 +295,66 @@ router.post("/:month/distribute", async (req, res) => {
 ------------------------------------------- */
 router.post("/rollover/:month", async (req, res) => {
   const { month } = req.params;
+  const error = validateBudgetMonth(month);
+  if (error) return res.status(400).json({ error });
+
+  const [year, m] = month.split("-").map(Number);
+  const nextMonth =
+    m === 12
+      ? `${String(year + 1).padStart(4, "0")}-01`
+      : `${String(year).padStart(4, "0")}-${String(m + 1).padStart(2, "0")}`;
+  const nextMonthError = validateBudgetMonth(nextMonth, "next month");
 
   try {
-    const currentResult = await pool.query(
-      `
-      SELECT month, total_budget, remaining
-      FROM budgets
-      WHERE month = $1
-      `,
-      [month],
-    );
+    const outcome = await withBudgetTransaction(async (client) => {
+      await lockBudgetMonths(client, nextMonthError ? [month] : [month, nextMonth]);
+      const currentResult = await client.query(
+        `
+        SELECT month, total_budget, remaining
+        FROM budgets
+        WHERE month = $1
+        `,
+        [month],
+      );
+      const current = currentResult.rows[0];
+      if (!current) return { status: "not-found" as const };
+      const remaining = current.remaining;
+      if (remaining <= 0) return { status: "no-remaining" as const };
+      if (nextMonthError) return { status: "invalid-next-month" as const };
 
-    const current = currentResult.rows[0];
-    if (!current) {
+      await assertBudgetLimit(client, nextMonth, remaining, true);
+      await client.query(
+        `
+        INSERT INTO budgets (month, total_budget, remaining)
+        VALUES ($1, 0, 0)
+        ON CONFLICT (month) DO NOTHING
+        `,
+        [nextMonth],
+      );
+      await client.query(
+        `
+        UPDATE budgets
+        SET total_budget = total_budget + $1
+        WHERE month = $2
+        `,
+        [remaining, nextMonth],
+      );
+      return { status: "success" as const, remaining };
+    });
+    if (outcome.status === "not-found") {
       return res.status(404).json({ error: "Budget not found" });
     }
-
-    const remaining = current.remaining;
-    if (remaining <= 0) {
-      return res
-        .status(400)
-        .json({ error: "No remaining budget to roll over" });
+    if (outcome.status === "no-remaining") {
+      return res.status(400).json({ error: "No remaining budget to roll over" });
     }
-
-    const [year, m] = month.split("-").map(Number);
-    const nextMonth =
-      m === 12 ? `${year + 1}-01` : `${year}-${String(m + 1).padStart(2, "0")}`;
-
-    await pool.query(
-      `
-      INSERT INTO budgets (month, total_budget, remaining)
-      VALUES ($1, 0, 0)
-      ON CONFLICT (month) DO NOTHING
-      `,
-      [nextMonth],
-    );
-
-    await pool.query(
-      `
-      UPDATE budgets
-      SET total_budget = total_budget + $1
-      WHERE month = $2
-      `,
-      [remaining, nextMonth],
-    );
-
-    res.json({
-      success: true,
-      from: month,
-      to: nextMonth,
-      amount: remaining,
-    });
+    if (outcome.status === "invalid-next-month") {
+      return res.status(400).json({ error: nextMonthError });
+    }
+    res.json({ success: true, from: month, to: nextMonth, amount: outcome.remaining });
   } catch (err) {
+    if (err instanceof BudgetConflictError) {
+      return res.status(409).json({ error: err.message });
+    }
     console.error("POST /budget/rollover error:", err);
     res.status(500).json({ error: "Failed to roll over budget" });
   }
@@ -310,47 +365,53 @@ router.post("/rollover/:month", async (req, res) => {
 ------------------------------------------- */
 router.post("/copy/:from/:to", async (req, res) => {
   const { from, to } = req.params;
+  const error = validateBudgetMonth(from, "from") ?? validateBudgetMonth(to, "to");
+  if (error) return res.status(400).json({ error });
 
   try {
-    const prevResult = await pool.query(
-      `
-      SELECT total_budget, remaining
-      FROM budgets
-      WHERE month = $1
-      `,
-      [from],
-    );
-
-    const prev = prevResult.rows[0];
-    if (!prev) return res.status(404).json(null);
-
-    await pool.query(
-      `
-      INSERT INTO budgets (month, total_budget, remaining)
-      VALUES ($1, $2, $3)
-      ON CONFLICT (month) DO UPDATE SET
-        total_budget = EXCLUDED.total_budget,
-        remaining = EXCLUDED.remaining
-      `,
-      [to, prev.total_budget, prev.remaining],
-    );
-
-    const newResult = await pool.query(
-      `
-      SELECT id, month, total_budget, remaining
-      FROM budgets
-      WHERE month = $1
-      `,
-      [to],
-    );
-
-    const copiedBudget = newResult.rows[0];
+    const copiedBudget = await withBudgetTransaction(async (client) => {
+      await lockBudgetMonths(client, [from, to]);
+      const prevResult = await client.query(
+        `
+        SELECT total_budget, remaining
+        FROM budgets
+        WHERE month = $1
+        `,
+        [from],
+      );
+      const prev = prevResult.rows[0];
+      if (!prev) return null;
+      await assertBudgetLimit(client, to, prev.total_budget);
+      await client.query(
+        `
+        INSERT INTO budgets (month, total_budget, remaining)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (month) DO UPDATE SET
+          total_budget = EXCLUDED.total_budget,
+          remaining = EXCLUDED.remaining
+        `,
+        [to, prev.total_budget, prev.remaining],
+      );
+      const newResult = await client.query(
+        `
+        SELECT id, month, total_budget, remaining
+        FROM budgets
+        WHERE month = $1
+        `,
+        [to],
+      );
+      return newResult.rows[0];
+    });
+    if (!copiedBudget) return res.status(404).json(null);
     res.json({
       ...copiedBudget,
       total_budget: parseFloat(copiedBudget.total_budget),
       remaining: parseFloat(copiedBudget.remaining),
     });
   } catch (err) {
+    if (err instanceof BudgetConflictError) {
+      return res.status(409).json({ error: err.message });
+    }
     console.error("POST /budget/copy error:", err);
     res.status(500).json({ error: "Failed to copy budget" });
   }
