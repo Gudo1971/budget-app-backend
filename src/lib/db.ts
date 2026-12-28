@@ -27,9 +27,12 @@ const poolConfig: PoolConfig & { family?: number } = {
   connectionTimeoutMillis: 10000,
 
   // ⭐ BELANGRIJK: Supabase + Windows + Node fix
-  ssl: {
-    rejectUnauthorized: false,
-  },
+  ssl:
+    process.env.DATABASE_SSL?.toLowerCase() === "false"
+      ? false
+      : {
+          rejectUnauthorized: false,
+        },
 
   allowExitOnIdle: false,
 };
