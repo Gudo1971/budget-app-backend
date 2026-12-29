@@ -7,8 +7,18 @@ import {
   lockBudgetMonths,
   withBudgetTransaction,
 } from "../lib/budgetLimits";
+import {
+  getRemaining,
+  getRollover,
+  isMonthOver,
+  isSettled,
+  recordRollover,
+} from "../lib/rollover";
 
 const router = Router();
+
+const MONTH_NOT_OVER = "Rollover kan pas als de maand voorbij is";
+const ALREADY_ROLLED_OVER = "Deze maand is al doorgeschoven of verdeeld";
 
 /* -------------------------------------------
    GET ALL BUDGETS
@@ -78,12 +88,12 @@ router.get("/:month", async (req, res) => {
         month,
         total_budget: 0,
         remaining: 0,
+        rollover: 0,
         subBudgets: [],
       });
     }
 
-    const normalizedRemaining =
-      row.remaining === null ? row.total_budget : row.remaining;
+    const normalizedRemaining = await getRemaining(pool, row);
 
     const subResult = await pool.query(
       `
@@ -98,7 +108,8 @@ router.get("/:month", async (req, res) => {
       id: row.id,
       month: row.month,
       total_budget: parseFloat(row.total_budget), // ✅ Parse to number
-      remaining: parseFloat(normalizedRemaining), // ✅ Parse to number
+      remaining: normalizedRemaining,
+      rollover: await getRollover(pool, month),
       subBudgets: subResult.rows.map((sub) => ({
         ...sub,
         amount: parseFloat(sub.amount), // ✅ Parse to number
@@ -241,9 +252,16 @@ router.post("/:month/distribute", async (req, res) => {
       );
       if (!currentResult.rows[0]) return "not-found";
       if (nextMonthError) return "invalid-next-month";
+      if (!isMonthOver(month)) return "month-not-over";
+      if (await isSettled(client, month, nextMonth)) return "already-rolled-over";
+      const available = await getRemaining(client, currentResult.rows[0]);
+      if (Math.round((rollover * 1 + savings * 1) * 100) > Math.round(available * 100)) {
+        return "exceeds-remaining";
+      }
 
       if (rollover > 0) {
         await assertBudgetLimit(client, nextMonth, rollover, true);
+        await recordRollover(client, nextMonth, rollover);
         await client.query(
           `
           INSERT INTO budgets (month, total_budget, remaining)
@@ -279,6 +297,17 @@ router.post("/:month/distribute", async (req, res) => {
     }
     if (outcome === "invalid-next-month") {
       return res.status(400).json({ error: nextMonthError });
+    }
+    if (outcome === "month-not-over") {
+      return res.status(409).json({ error: MONTH_NOT_OVER });
+    }
+    if (outcome === "already-rolled-over") {
+      return res.status(409).json({ error: ALREADY_ROLLED_OVER });
+    }
+    if (outcome === "exceeds-remaining") {
+      return res
+        .status(409)
+        .json({ error: "Het bedrag is hoger dan wat er van deze maand over is" });
     }
     res.json({ success: true });
   } catch (err) {
@@ -318,11 +347,16 @@ router.post("/rollover/:month", async (req, res) => {
       );
       const current = currentResult.rows[0];
       if (!current) return { status: "not-found" as const };
-      const remaining = current.remaining;
+      if (await isSettled(client, month, nextMonth)) {
+        return { status: "already-rolled-over" as const };
+      }
+      const remaining = await getRemaining(client, current);
       if (remaining <= 0) return { status: "no-remaining" as const };
       if (nextMonthError) return { status: "invalid-next-month" as const };
+      if (!isMonthOver(month)) return { status: "month-not-over" as const };
 
       await assertBudgetLimit(client, nextMonth, remaining, true);
+      await recordRollover(client, nextMonth, remaining);
       await client.query(
         `
         INSERT INTO budgets (month, total_budget, remaining)
@@ -334,7 +368,8 @@ router.post("/rollover/:month", async (req, res) => {
       await client.query(
         `
         UPDATE budgets
-        SET total_budget = total_budget + $1
+        SET total_budget = total_budget + $1,
+          remaining = remaining + $1
         WHERE month = $2
         `,
         [remaining, nextMonth],
@@ -349,6 +384,12 @@ router.post("/rollover/:month", async (req, res) => {
     }
     if (outcome.status === "invalid-next-month") {
       return res.status(400).json({ error: nextMonthError });
+    }
+    if (outcome.status === "month-not-over") {
+      return res.status(409).json({ error: MONTH_NOT_OVER });
+    }
+    if (outcome.status === "already-rolled-over") {
+      return res.status(409).json({ error: ALREADY_ROLLED_OVER });
     }
     res.json({ success: true, from: month, to: nextMonth, amount: outcome.remaining });
   } catch (err) {
@@ -381,7 +422,15 @@ router.post("/copy/:from/:to", async (req, res) => {
       );
       const prev = prevResult.rows[0];
       if (!prev) return null;
-      await assertBudgetLimit(client, to, prev.total_budget);
+      // A rollover belongs to its own month and is never copied along.
+      const delta =
+        (await getRollover(client, to)) - (await getRollover(client, from));
+      const shift = (value: string | null) =>
+        delta === 0 || value === null
+          ? value
+          : (Number(value) + delta).toFixed(2);
+      const totalBudget = shift(prev.total_budget)!;
+      await assertBudgetLimit(client, to, totalBudget);
       await client.query(
         `
         INSERT INTO budgets (month, total_budget, remaining)
@@ -390,7 +439,7 @@ router.post("/copy/:from/:to", async (req, res) => {
           total_budget = EXCLUDED.total_budget,
           remaining = EXCLUDED.remaining
         `,
-        [to, prev.total_budget, prev.remaining],
+        [to, totalBudget, shift(prev.remaining)],
       );
       const newResult = await client.query(
         `

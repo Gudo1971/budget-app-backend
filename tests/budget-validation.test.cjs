@@ -53,6 +53,7 @@ function createDatabase({
   sourceBudget,
   subBudgets = [],
   transactions = [],
+  rollovers = {},
   failOn,
 } = {}) {
   const budgets = new Map();
@@ -83,7 +84,11 @@ function createDatabase({
   const harnessErrors = [];
   const lockEvents = [];
   const lockTails = new Map();
-  let state = { budgets, rows, savings, transactions: structuredClone(transactions) };
+  let state = {
+    budgets, rows, savings,
+    transactions: structuredClone(transactions),
+    rollovers: new Map(Object.entries(rollovers)),
+  };
   let nextSubBudgetId = rows.length + 1;
   let nextBudgetId = budgets.size + 1;
 
@@ -93,6 +98,7 @@ function createDatabase({
       subBudgets: state.rows,
       savings: state.savings,
       transactions: state.transactions,
+      rollovers: Object.fromEntries(state.rollovers),
     });
   }
 
@@ -116,6 +122,9 @@ function createDatabase({
     }
     state.rows.sort((a, b) => a.id - b.id);
     state.savings.push(...structuredClone(changed.savings.slice(base.savings.length)));
+    for (const [month, amount] of changed.rollovers) {
+      if (base.rollovers.get(month) !== amount) state.rollovers.set(month, amount);
+    }
     for (const transaction of changed.transactions) {
       const before = base.transactions.find((item) => item.id === transaction.id);
       if (JSON.stringify(before) === JSON.stringify(transaction)) continue;
@@ -204,20 +213,6 @@ function createDatabase({
       return { rows: [], rowCount: row ? 1 : 0 };
     }
 
-    if (statement.startsWith("SELECT id FROM categories WHERE user_id =")) {
-      return { rows: [{ id: 999 }], rowCount: 1 };
-    }
-    if (statement.startsWith("UPDATE transactions SET category_id =")) {
-      const [categoryId, oldCategoryId, userId] = params;
-      let rowCount = 0;
-      for (const transaction of transactions) {
-        if (transaction.category_id === oldCategoryId && transaction.user_id === userId) {
-          transaction.category_id = categoryId;
-          rowCount++;
-        }
-      }
-      return { rows: [], rowCount };
-    }
     if (statement.startsWith("DELETE FROM sub_budgets ")) {
       const index = rows.findIndex((item) =>
         item.id === Number(params[0]) && item.user_id === params[1]
@@ -267,8 +262,35 @@ function createDatabase({
 
     if (statement.startsWith("UPDATE budgets SET total_budget = total_budget +")) {
       const row = budgets.get(params[1]);
-      if (row) row.total_budget = decimal(cents(row.total_budget) + cents(params[0]));
+      if (row) {
+        row.total_budget = decimal(cents(row.total_budget) + cents(params[0]));
+        row.remaining = decimal(cents(row.remaining) + cents(params[0]));
+      }
       return { rows: [], rowCount: row ? 1 : 0 };
+    }
+
+    if (statement.startsWith("SELECT amount FROM rollovers WHERE month =")) {
+      const amount = data.rollovers.get(params[0]);
+      return { rows: amount === undefined ? [] : [{ amount }], rowCount: amount === undefined ? 0 : 1 };
+    }
+    if (statement.startsWith("INSERT INTO rollovers ")) {
+      const [month, amount] = params;
+      if (data.rollovers.has(month)) {
+        throw new Error("Synthetic PostgreSQL unique constraint violation");
+      }
+      data.rollovers.set(month, numeric(amount));
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (statement.startsWith("SELECT 1 FROM savings WHERE source_month =")) {
+      const found = savings.filter((item) => item.source_month === params[0]);
+      return { rows: structuredClone(found), rowCount: found.length };
+    }
+    if (statement.startsWith("SELECT COALESCE(SUM(-amount), 0) AS expenses FROM transactions")) {
+      const total = transactions
+        .filter((item) => item.amount < 0 && item.transaction_date?.startsWith(params[0]))
+        .reduce((sum, item) => sum - cents(item.amount), 0n);
+      return { rows: [{ expenses: decimal(total) }], rowCount: 1 };
     }
 
     if (statement.startsWith("INSERT INTO savings ")) {
@@ -610,17 +632,17 @@ test("budget and sub-budget validation", async (t) => {
     assert.deepEqual(db.lockEvents, [202610, 202611]);
   });
 
-  await scenario("deleting a sub-budget keeps transaction reassignment atomic", {
+  await scenario("deleting a sub-budget leaves transaction categories alone", {
     ...allocated,
     transactions: [{ id: 1, user_id: USER, category_id: 1 }],
   }, async (db) => {
     success(await request("DELETE", "/api/sub-budgets/1?user_id=demo-user", undefined));
     const state = db.snapshot();
     assert.equal(state.subBudgets.length, 1);
-    assert.equal(state.transactions[0].category_id, 999);
+    assert.equal(state.transactions[0].category_id, 1);
   });
 
-  await scenario("a failed sub-budget deletion rolls back transaction reassignment", {
+  await scenario("a failed sub-budget deletion changes nothing", {
     ...allocated,
     transactions: [{ id: 1, user_id: USER, category_id: 1 }],
     failOn: "DELETE FROM sub_budgets",
@@ -740,16 +762,62 @@ test("budget and sub-budget validation", async (t) => {
     assert.deepEqual(state.savings, [{ month: MONTH, amount: "10", source_month: MONTH }]);
   });
 
-  await scenario("rollover preserves the remaining budget calculation", {
-    budget: 100, remaining: 30,
+  await scenario("rollover moves what the transactions leave over, not the stored amount", {
+    budget: 100, remaining: 5,
+    transactions: [
+      { id: 1, amount: -70, transaction_date: `${MONTH}-05` },
+      { id: 2, amount: 500, transaction_date: `${MONTH}-06` },
+    ],
   }, async (db) => {
     const response = await request("POST", `/api/budget/rollover/${MONTH}`, {});
     success(response);
     assert.deepEqual(await response.json(), {
-      success: true, from: MONTH, to: "2026-12", amount: "30",
+      success: true, from: MONTH, to: "2026-12", amount: 30,
     });
     const state = db.snapshot();
     assert.equal(state.budgets[1].total_budget, "30");
+    assert.equal(state.budgets[1].remaining, "30");
+  });
+
+  await scenario("distribution cannot exceed what the transactions leave over", {
+    budget: 100, remaining: 100,
+    transactions: [{ id: 1, amount: -90, transaction_date: `${MONTH}-05` }],
+  }, async (db) => {
+    const before = db.snapshot();
+    rejected(await request("POST", `/api/budget/${MONTH}/distribute`, {
+      rollover: 20, savings: 0,
+    }), before, db);
+  });
+
+  for (const [label, endpoint] of [
+    ["rollover", "/api/budget/rollover/9998-01"],
+    ["distribution", "/api/budget/9998-01/distribute"],
+  ]) {
+    await scenario(`${label} is rejected while the month is not over`, {
+      budget: 100, budgetMonth: "9998-01", remaining: 30,
+    }, async (db) => {
+      const before = db.snapshot();
+      rejected(await request("POST", endpoint, { rollover: 20, savings: 0 }), before, db);
+    });
+  }
+
+  await scenario("a month cannot be rolled over twice", {
+    budget: 100, remaining: 30,
+  }, async (db) => {
+    success(await request("POST", `/api/budget/rollover/${MONTH}`, {}));
+    const before = db.snapshot();
+    assert.deepEqual(before.rollovers, { "2026-12": "100" });
+    rejected(await request("POST", `/api/budget/rollover/${MONTH}`, {}), before, db);
+    rejected(await request("POST", `/api/budget/${MONTH}/distribute`, {
+      rollover: 20, savings: 0,
+    }), before, db);
+  });
+
+  await scenario("copying a budget leaves the source month's rollover behind", {
+    budget: 130, remaining: 30, rollovers: { [MONTH]: "30" },
+  }, async (db) => {
+    success(await request("POST", `/api/budget/copy/${MONTH}/2026-12`, {}));
+    assert.equal(db.snapshot().budgets[1].total_budget, "100.00");
   });
 
   await scenario("a failed distribution rolls back the next month's budget", {
@@ -770,6 +838,7 @@ test("budget and sub-budget validation", async (t) => {
     await scenario(`${label} rejects insufficient coverage of existing next-month allocations`, {
       budget: 100, remaining: 20,
       subBudgets: [{ category_id: 1, month: "2026-12", amount: 50 }],
+      transactions: [{ id: 1, amount: -80, transaction_date: `${MONTH}-05` }],
     }, async (db) => {
       const before = db.snapshot();
       rejected(await request("POST", endpoint, { rollover: 20, savings: 0 }), before, db);

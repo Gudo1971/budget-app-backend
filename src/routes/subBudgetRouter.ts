@@ -140,7 +140,7 @@ subBudgetRouter.put("/:id", async (req, res) => {
 });
 
 /* -------------------------------------------------------
-   DELETE — sub‑budget verwijderen + transacties verplaatsen
+   DELETE — sub‑budget verwijderen
 ------------------------------------------------------- */
 subBudgetRouter.delete("/:id", async (req, res) => {
   const { id } = req.params;
@@ -155,26 +155,8 @@ subBudgetRouter.delete("/:id", async (req, res) => {
       const subBudget = await lockExistingSubBudget(client, id, userId);
       if (!subBudget) return "not-found";
 
-      const overigResult = await client.query(
-        `
-        SELECT id FROM categories
-        WHERE user_id = $1 AND name = 'Overig'
-        LIMIT 1
-        `,
-        [userId],
-      );
-      const overig = overigResult.rows[0] as { id: number } | undefined;
-      if (!overig) return "missing-category";
-
       await assertSubBudgetLimit(client, subBudget.month, 0, subBudget.id);
-      await client.query(
-        `
-        UPDATE transactions
-        SET category_id = $1
-        WHERE category_id = $2 AND user_id = $3
-        `,
-        [overig.id, subBudget.category_id, userId],
-      );
+      // Transactions keep their category: a sub-budget is only a planned amount.
       await client.query(
         `
         DELETE FROM sub_budgets
@@ -187,11 +169,6 @@ subBudgetRouter.delete("/:id", async (req, res) => {
 
     if (outcome === "not-found") {
       return res.status(404).json({ error: "Sub-budget not found" });
-    }
-    if (outcome === "missing-category") {
-      return res.status(500).json({
-        error: "Overig category not found for this user",
-      });
     }
     res.json({ success: true });
   } catch (err) {
