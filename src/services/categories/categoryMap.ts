@@ -19,6 +19,11 @@ export const CATEGORY_MAP: Record<string, number> = {
   café: 2,
   bar: 2,
   snackbar: 2,
+  coffee: 2,
+  koffie: 2,
+  starbucks: 2,
+  vapiano: 2,
+  pannenkoek: 2,
 
   // 3. Persoonlijke verzorging
   etos: 3,
@@ -42,6 +47,7 @@ export const CATEGORY_MAP: Record<string, number> = {
   fysio: 5,
   tandarts: 5,
   ziekenhuis: 5,
+  zorgverzekering: 5,
 
   // 6. Abonnementen
   netflix: 6,
@@ -49,6 +55,7 @@ export const CATEGORY_MAP: Record<string, number> = {
   disney: 6,
   ziggo: 6,
   kpn: 6,
+  icloud: 6,
 
   // 7. Woonkosten
   huur: 7,
@@ -77,6 +84,8 @@ export const CATEGORY_MAP: Record<string, number> = {
   stadsschouwburg: 11,
   bioscoop: 11,
   theater: 11,
+  pathe: 11,
+  cinema: 11,
 
   // 12. Inkomen
   salaris: 12,
