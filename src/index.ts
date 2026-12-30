@@ -34,6 +34,9 @@ import { debugRouter } from "./routes/debug.routes";
 import fetch from "node-fetch";
 import summaryRouter from "./routes/summary";
 
+import savingsAllocationsRouter from "./routes/savings-allocations";
+import savingsReservationsRouter from "./routes/savings-reservations";
+
 import { subBudgetRouter } from "./routes/subBudgetRouter";
 
 // ⭐ Helper: run daily at specific time
@@ -88,13 +91,18 @@ async function startServer() {
   }
   console.log("✅ Database connection successful");
 
-  // 2. Run migrations
-  console.log("🔄 Running database migrations...");
-  try {
-    await runMigrations();
-  } catch (error) {
-    console.error("❌ Migration failed:", error);
-    process.exit(1);
+  // 2. Run migrations only when explicitly enabled
+  if (process.env.RUN_MIGRATIONS === "true") {
+    console.log("🔄 Running database migrations...");
+
+    try {
+      await runMigrations();
+    } catch (error) {
+      console.error("❌ Migration failed:", error);
+      process.exit(1);
+    }
+  } else {
+    console.log("⏭️ Automatic database migrations disabled");
   }
 
   // 3. Start Express server
@@ -169,6 +177,8 @@ async function startServer() {
   app.use("/api/merchant-categories", merchantCategoryRoute);
   app.use("/api/receipts", archiveRoutes);
   app.use("/debug", debugRouter);
+  app.use("/api/savings/allocations", savingsAllocationsRouter);
+  app.use("/api/savings/reservations", savingsReservationsRouter);
 
   app.use("/api/summary", summaryRouter);
   app.use("/api/month", monthRouter);
