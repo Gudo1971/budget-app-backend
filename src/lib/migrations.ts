@@ -163,6 +163,26 @@ export const migrations: Migration[] = [
     WHERE code IS NOT NULL;
   `,
   },
+  {
+    version: 6,
+    name: "add_free_savings",
+    up: `
+    ALTER TABLE savings_goals
+      ADD COLUMN IF NOT EXISTS goal_type TEXT NOT NULL DEFAULT 'target';
+
+    ALTER TABLE savings_goals
+      DROP CONSTRAINT IF EXISTS savings_goals_goal_type_check;
+
+    ALTER TABLE savings_goals
+      ADD CONSTRAINT savings_goals_goal_type_check
+      CHECK (goal_type IN ('target', 'free'));
+
+    CREATE UNIQUE INDEX IF NOT EXISTS
+      savings_goals_one_free_per_user
+    ON savings_goals (user_id)
+    WHERE goal_type = 'free';
+  `,
+  },
 ];
 
 /**

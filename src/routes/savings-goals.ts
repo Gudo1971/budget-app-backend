@@ -34,9 +34,24 @@ router.get("/", async (req, res) => {
         error: "INVALID_USER_ID",
       });
     }
+    // Zorg dat iedere gebruiker een Vrij sparen-spaarpot heeft
+    await pool.query(
+      `
+  INSERT INTO savings_goals (
+    user_id,
+    name,
+    goal_type,
+    target_amount,
+    current_amount
+  )
+  VALUES ($1, 'Vrij sparen', 'free', 0, 0)
+  ON CONFLICT DO NOTHING
+  `,
+      [userId],
+    );
     const result = await pool.query(
       `
-      SELECT id, name, target_amount, current_amount, deadline, status
+      SELECT id, name, goal_type, target_amount, current_amount, deadline, status
       FROM savings_goals
       WHERE user_id = $1
       ORDER BY deadline ASC
