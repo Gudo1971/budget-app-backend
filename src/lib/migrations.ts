@@ -183,6 +183,17 @@ export const migrations: Migration[] = [
     WHERE goal_type = 'free';
   `,
   },
+  {
+    version: 7,
+    name: "add_savings_movement_comments",
+    up: `
+    ALTER TABLE savings_movements
+      ADD COLUMN IF NOT EXISTS comment TEXT;
+
+    ALTER TABLE savings_movements
+      ADD COLUMN IF NOT EXISTS comment_updated_at TIMESTAMPTZ;
+  `,
+  },
 ];
 
 /**

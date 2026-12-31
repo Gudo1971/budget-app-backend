@@ -36,6 +36,8 @@ import summaryRouter from "./routes/summary";
 
 import savingsAllocationsRouter from "./routes/savings-allocations";
 import savingsReservationsRouter from "./routes/savings-reservations";
+import savingsTransfersRouter from "./routes/savings-transfers";
+import savingsTransactionsRouter from "./routes/savings-transactions";
 
 import { subBudgetRouter } from "./routes/subBudgetRouter";
 
@@ -179,7 +181,9 @@ async function startServer() {
   app.use("/debug", debugRouter);
   app.use("/api/savings/allocations", savingsAllocationsRouter);
   app.use("/api/savings/reservations", savingsReservationsRouter);
+  app.use("/api/savings/transactions", savingsTransactionsRouter);
 
+  app.use("/api/savings/transfers", savingsTransfersRouter);
   app.use("/api/summary", summaryRouter);
   app.use("/api/month", monthRouter);
   app.use(errorHandler);
