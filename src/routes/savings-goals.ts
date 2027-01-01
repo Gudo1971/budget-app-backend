@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { pool } from "../lib/db";
+import { randomUUID } from "crypto";
 
 function hasValidDecimals(amount: number): boolean {
   return Number.isInteger(Number((amount * 100).toFixed(6)));
@@ -243,10 +244,7 @@ router.patch("/:id", async (req, res) => {
     }
 
     // Status controleren
-    if (
-      status !== undefined &&
-      !["active", "completed", "archived"].includes(status)
-    ) {
+    if (status !== undefined && !["active", "completed"].includes(status)) {
       return res.status(400).json({
         error: "INVALID_SAVINGS_GOAL_STATUS",
       });
@@ -266,6 +264,7 @@ router.patch("/:id", async (req, res) => {
         status = COALESCE($5, status),
         updated_at = NOW()
       WHERE id = $6 AND user_id = $7
+      And status <> 'archived'
       RETURNING
         id,
         name,
@@ -300,6 +299,366 @@ router.patch("/:id", async (req, res) => {
     return res.status(500).json({
       error: "FAILED_TO_UPDATE_SAVINGS_GOAL",
     });
+  }
+});
+
+// POST /savings-goals/:id/archive
+router.post("/:id/archive", async (req, res) => {
+  //  archiveringslogica
+  const savingsGoalId = Number(req.params.id);
+
+  if (!Number.isSafeInteger(savingsGoalId) || savingsGoalId <= 0) {
+    return res.status(400).json({
+      error: "INVALID_SAVINGS_GOAL_ID",
+    });
+  }
+  const { userId, distributions } = req.body;
+
+  if (typeof userId !== "string" || userId.trim() === "") {
+    return res.status(400).json({
+      error: "INVALID_USER_ID",
+    });
+  }
+  if (distributions !== undefined && !Array.isArray(distributions)) {
+    return res.status(400).json({
+      error: "INVALID_SAVINGS_DISTRIBUTIONS",
+    });
+  }
+  const requestedDestinationIds = Array.isArray(distributions)
+    ? distributions.map((distribution) => distribution?.goal_id)
+    : [];
+
+  const involvedGoalIds = [savingsGoalId, ...requestedDestinationIds];
+  if (
+    requestedDestinationIds.some(
+      (id) => !Number.isSafeInteger(id) || id <= 0 || id === savingsGoalId,
+    )
+  ) {
+    return res.status(400).json({
+      error: "INVALID_SAVINGS_DISTRIBUTION",
+    });
+  }
+
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    //  databasecontroles en wijzigingen
+    const goalsResult = await client.query(
+      `
+  SELECT id, goal_type, current_amount, target_amount, status
+  FROM savings_goals
+  WHERE user_id = $1
+    AND id = ANY($2::int[])
+  ORDER BY id
+  FOR UPDATE
+  `,
+      [userId, involvedGoalIds],
+    );
+
+    const goal = goalsResult.rows.find((row) => row.id === savingsGoalId);
+
+    if (!goal) {
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        error: "SAVINGS_GOAL_NOT_FOUND",
+      });
+    }
+
+    if (goal.goal_type === "free") {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        error: "CANNOT_ARCHIVE_FREE_SAVINGS",
+      });
+    }
+    if (goal.status === "archived") {
+      await client.query("ROLLBACK");
+
+      return res.status(409).json({
+        error: "SAVINGS_GOAL_ALREADY_ARCHIVED",
+      });
+    }
+    const currentAmount = Number(goal.current_amount);
+    if (!Number.isFinite(currentAmount) || currentAmount < 0) {
+      await client.query("ROLLBACK");
+
+      return res.status(409).json({
+        error: "INVALID_SAVINGS_GOAL_BALANCE",
+      });
+    }
+    type SavingsDistribution = {
+      goal_id: number;
+      amount: number;
+    };
+
+    const normalizedDistributions: SavingsDistribution[] = distributions ?? [];
+    if (currentAmount === 0 && normalizedDistributions.length > 0) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        error: "DISTRIBUTIONS_NOT_ALLOWED_FOR_EMPTY_GOAL",
+      });
+    }
+    if (currentAmount > 0 && normalizedDistributions.length === 0) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        error: "SAVINGS_DISTRIBUTION_REQUIRED",
+      });
+    }
+    for (const distribution of normalizedDistributions) {
+      const { goal_id, amount } = distribution ?? {};
+
+      if (
+        !Number.isSafeInteger(goal_id) ||
+        goal_id <= 0 ||
+        goal_id === savingsGoalId ||
+        typeof amount !== "number" ||
+        !Number.isFinite(amount) ||
+        amount <= 0 ||
+        !hasValidDecimals(amount)
+      ) {
+        await client.query("ROLLBACK");
+
+        return res.status(400).json({
+          error: "INVALID_SAVINGS_DISTRIBUTION",
+        });
+      }
+    }
+    const destinationIds = normalizedDistributions.map(
+      (distribution) => distribution.goal_id,
+    );
+
+    if (new Set(destinationIds).size !== destinationIds.length) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        error: "DUPLICATE_SAVINGS_DESTINATION",
+      });
+    }
+    const totalDistributionCents = normalizedDistributions.reduce(
+      (total, distribution) => total + Math.round(distribution.amount * 100),
+      0,
+    );
+
+    const currentAmountCents = Math.round(currentAmount * 100);
+
+    if (totalDistributionCents !== currentAmountCents) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        error: "SAVINGS_DISTRIBUTION_TOTAL_MISMATCH",
+      });
+      const exactTotalResult = await client.query(
+        `
+  SELECT
+    COALESCE(SUM(amount), 0) = $1::numeric AS matches
+  FROM unnest($2::numeric[]) AS amounts(amount)
+  `,
+        [
+          goal.current_amount,
+          normalizedDistributions.map((distribution) => distribution.amount),
+        ],
+      );
+
+      if (exactTotalResult.rows[0].matches !== true) {
+        await client.query("ROLLBACK");
+
+        return res.status(400).json({
+          error: "SAVINGS_DISTRIBUTION_TOTAL_MISMATCH",
+        });
+      }
+    }
+    const destinationGoals = goalsResult.rows.filter((goal) =>
+      destinationIds.includes(goal.id),
+    );
+
+    if (destinationGoals.length !== destinationIds.length) {
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        error: "SAVINGS_DESTINATION_NOT_FOUND",
+      });
+    }
+
+    if (
+      destinationGoals.some((destination) => destination.status === "archived")
+    ) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        error: "ARCHIVED_SAVINGS_DESTINATION",
+      });
+    }
+    for (const distribution of normalizedDistributions) {
+      const { goal_id: destinationId, amount } = distribution;
+
+      const transferReference = randomUUID();
+
+      //  saldoverplaatsing en  transactiemutaties.
+      const updatedSource = await client.query(
+        `
+  UPDATE savings_goals
+  SET
+    current_amount = current_amount - $1,
+    updated_at = NOW()
+  WHERE id = $2
+    AND user_id = $3
+    AND current_amount >= $1
+    AND status <> 'archived'
+  RETURNING current_amount
+  `,
+        [amount, savingsGoalId, userId],
+      );
+      if (updatedSource.rows.length !== 1) {
+        await client.query("ROLLBACK");
+
+        return res.status(409).json({
+          error: "INSUFFICIENT_SAVINGS_BALANCE",
+        });
+      }
+      const updatedDestination = await client.query(
+        `
+  UPDATE savings_goals
+  SET
+    current_amount = current_amount + $1,
+    updated_at = NOW()
+  WHERE id = $2
+    AND user_id = $3
+    AND status <> 'archived'
+  RETURNING current_amount
+  `,
+        [amount, destinationId, userId],
+      );
+      if (updatedDestination.rows.length !== 1) {
+        await client.query("ROLLBACK");
+
+        return res.status(409).json({
+          error: "SAVINGS_DESTINATION_UPDATE_FAILED",
+        });
+      }
+      await client.query(
+        `
+  INSERT INTO savings_movements (
+    user_id,
+    savings_goal_id,
+    amount,
+    movement_type,
+    source_type,
+    source_reference
+  )
+  VALUES ($1, $2, $3, $4, $5, $6)
+  `,
+        [
+          userId,
+          savingsGoalId,
+          -amount,
+          "TRANSFER_OUT",
+          "INTERNAL_TRANSFER",
+          transferReference,
+        ],
+      );
+
+      await client.query(
+        `
+  INSERT INTO savings_movements (
+    user_id,
+    savings_goal_id,
+    amount,
+    movement_type,
+    source_type,
+    source_reference
+  )
+  VALUES ($1, $2, $3, $4, $5, $6)
+  `,
+        [
+          userId,
+          destinationId,
+          amount,
+          "TRANSFER_IN",
+          "INTERNAL_TRANSFER",
+          transferReference,
+        ],
+      );
+    }
+    const balanceResult = await client.query(
+      `
+  SELECT current_amount
+  FROM savings_goals
+  WHERE id = $1
+    AND user_id = $2
+  `,
+      [savingsGoalId, userId],
+    );
+
+    if (
+      balanceResult.rows.length !== 1 ||
+      Number(balanceResult.rows[0].current_amount) !== 0
+    ) {
+      await client.query("ROLLBACK");
+
+      return res.status(409).json({
+        error: "SAVINGS_GOAL_BALANCE_NOT_ZERO",
+      });
+    }
+    const archivedResult = await client.query(
+      `
+  UPDATE savings_goals
+  SET
+    status = 'archived',
+    updated_at = NOW()
+  WHERE id = $1
+    AND user_id = $2
+    AND current_amount = 0
+    AND status <> 'archived'
+    AND goal_type = 'target'
+  RETURNING id, name, status, current_amount
+  `,
+      [savingsGoalId, userId],
+    );
+    if (archivedResult.rows.length !== 1) {
+      await client.query("ROLLBACK");
+
+      return res.status(409).json({
+        error: "SAVINGS_GOAL_ARCHIVE_FAILED",
+      });
+    }
+    await client.query(
+      `
+  UPDATE savings_goals
+  SET
+    status = CASE
+      WHEN goal_type = 'free' THEN 'active'
+      WHEN current_amount >= target_amount THEN 'completed'
+      ELSE 'active'
+    END,
+    updated_at = NOW()
+  WHERE user_id = $1
+    AND id = ANY($2::int[])
+    AND status <> 'archived'
+  `,
+      [userId, destinationIds],
+    );
+
+    await client.query("COMMIT");
+    return res.status(200).json({
+      message: "SAVINGS_GOAL_ARCHIVED",
+      goal: archivedResult.rows[0],
+      distributions: normalizedDistributions,
+    });
+  } catch (error) {
+    await client.query("ROLLBACK");
+
+    console.error("Error archiving savings goal:", error);
+
+    return res.status(500).json({
+      error: "FAILED_TO_ARCHIVE_SAVINGS_GOAL",
+    });
+  } finally {
+    client.release();
   }
 });
 
