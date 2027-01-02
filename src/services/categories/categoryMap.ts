@@ -102,8 +102,4 @@ export const CATEGORY_MAP: Record<string, number> = {
 
   // 13. Overig (fallback)
   // 18. Sparen
-  spaarrekening: 18,
-  "naar sparen": 18,
-  "van spaarrekening": 18,
-  spaaroverboeking: 18,
 };

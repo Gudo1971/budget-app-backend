@@ -36,7 +36,9 @@ export const csvImportService = {
         categoryId = resolved.category_id;
 
         // 4) Memory leren
-        await upsertMerchantMemory(userId, normalized, categoryId);
+        if (categoryId !== null) {
+          await upsertMerchantMemory(userId, normalized, categoryId);
+        }
       }
 
       const extracted = {
