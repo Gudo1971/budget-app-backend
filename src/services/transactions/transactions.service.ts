@@ -72,7 +72,7 @@ export const transactionService = {
   // ------------------------------------------------------------
   async create(body: any) {
     console.log(">>> CREATE CALLED WITH:", body);
-
+    const source = body.source ?? "manual";
     let amount, date, merchant, description, receiptId, userId;
 
     // CSV / manual input
@@ -159,7 +159,12 @@ export const transactionService = {
       desc.includes("budget") ||
       desc.includes("kgb");
 
-    const normalizedAmount = isIncome ? absAmount : -absAmount;
+    const normalizedAmount =
+      source === "csv" || source === "pdf"
+        ? rawAmount
+        : isIncome
+          ? absAmount
+          : -absAmount;
 
     // ------------------------------------------------------------
     // DUPLICATE CHECK
