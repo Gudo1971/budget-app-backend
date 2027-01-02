@@ -7,7 +7,61 @@ function hasValidDecimals(amount: number): boolean {
 
 const router = Router();
 
+// GET /api/savings/allocations/availability
+router.get("/availability", async (req, res) => {
+  try {
+    const { userId } = req.query;
+
+    if (typeof userId !== "string" || userId.trim() === "") {
+      return res.status(400).json({
+        error: "INVALID_USER_ID",
+      });
+    }
+
+    // Databasequery
+    const result = await pool.query(
+      `
+  SELECT
+    t.id AS transaction_id,
+    t.amount AS bank_amount,
+    COALESCE(SUM(a.amount), 0) AS allocated_amount,
+    GREATEST(
+      0,
+      ROUND(ABS(t.amount), 2) -
+      ROUND(COALESCE(SUM(a.amount), 0), 2)
+    ) AS available_amount
+  FROM transactions t
+  JOIN categories c
+    ON c.id = t.category_id
+  LEFT JOIN savings_bank_allocations a
+    ON a.transaction_id = t.id
+   AND a.user_id = t.user_id
+  WHERE t.user_id = $1
+    AND c.code = 'savings'
+  GROUP BY t.id, t.amount
+  ORDER BY t.id DESC
+  `,
+      [userId],
+    );
+    return res.json(
+      result.rows.map((row) => ({
+        transaction_id: Number(row.transaction_id),
+        bank_amount: Number(row.bank_amount),
+        allocated_amount: Number(row.allocated_amount),
+        available_amount: Number(row.available_amount),
+      })),
+    );
+  } catch (error) {
+    console.error("Error fetching savings availability:", error);
+
+    return res.status(500).json({
+      error: "INTERNAL_SERVER_ERROR",
+    });
+  }
+});
+
 // GET /api/savings/allocations/available
+
 router.get("/available", async (req, res) => {
   try {
     // Controle op het beschikbare bedrag.
