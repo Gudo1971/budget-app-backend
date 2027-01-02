@@ -3,7 +3,7 @@ import {
   getCategoryForMerchant,
   upsertMerchantMemory,
 } from "../merchantMemory/service/merchantMemory.service";
-
+import { pool } from "../../lib/db";
 export async function resolveCategory(
   userId: string,
   merchant: string,
@@ -12,6 +12,32 @@ export async function resolveCategory(
 ) {
   const merchantKey = merchant.toLowerCase();
   const desc = description.toLowerCase();
+  const isSavingsTransaction =
+    merchantKey.includes("spaarrekening") ||
+    desc.includes("naar sparen") ||
+    desc.includes("van spaarrekening") ||
+    desc.includes("spaaroverboeking");
+
+  if (isSavingsTransaction) {
+    const result = await pool.query(
+      `
+    SELECT id
+    FROM categories
+    WHERE user_id = $1
+      AND code = 'savings'
+    LIMIT 1
+    `,
+      [userId],
+    );
+
+    if (result.rows.length > 0) {
+      return {
+        category_id: result.rows[0].id,
+        confidence: 1,
+        source: "savings-category",
+      };
+    }
+  }
 
   // 1. Merchant memory (ASYNC!)
   const memory = await getCategoryForMerchant(userId, merchantKey);
@@ -64,7 +90,32 @@ export async function previewCategory(
   //  alleen-lezen categorieherkenning.
   const merchantKey = merchant.toLowerCase();
   const desc = description.toLowerCase();
+  const isSavingsTransaction =
+    merchantKey.includes("spaarrekening") ||
+    desc.includes("naar sparen") ||
+    desc.includes("van spaarrekening") ||
+    desc.includes("spaaroverboeking");
 
+  if (isSavingsTransaction) {
+    const result = await pool.query(
+      `
+    SELECT id
+    FROM categories
+    WHERE user_id = $1
+      AND code = 'savings'
+    LIMIT 1
+    `,
+      [userId],
+    );
+
+    if (result.rows.length > 0) {
+      return {
+        category_id: result.rows[0].id,
+        confidence: 1,
+        source: "savings-category",
+      };
+    }
+  }
   const memory = await getCategoryForMerchant(userId, merchantKey);
 
   if (memory) {
