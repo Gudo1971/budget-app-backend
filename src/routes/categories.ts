@@ -16,7 +16,7 @@ router.get("/", async (req, res) => {
 
     const result = await pool.query(
       `
-      SELECT id, name, color
+      SELECT id, name, color, code
       FROM categories
       WHERE user_id = $1
       ORDER BY name ASC
