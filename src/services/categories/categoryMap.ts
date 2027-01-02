@@ -96,6 +96,14 @@ export const CATEGORY_MAP: Record<string, number> = {
   kinderbijslag: 12,
   budget: 12,
   kgb: 12,
+  inkomen: 12,
+  inkomsten: 12,
+  bijschrijving: 12,
 
   // 13. Overig (fallback)
+  // 18. Sparen
+  spaarrekening: 18,
+  "naar sparen": 18,
+  "van spaarrekening": 18,
+  spaaroverboeking: 18,
 };

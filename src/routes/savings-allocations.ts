@@ -7,6 +7,76 @@ function hasValidDecimals(amount: number): boolean {
 
 const router = Router();
 
+// GET /api/savings/allocations/available
+router.get("/available", async (req, res) => {
+  try {
+    // Controle op het beschikbare bedrag.
+    const { userId, transactionId } = req.query;
+
+    if (typeof userId !== "string" || userId.trim() === "") {
+      return res.status(400).json({
+        error: "INVALID_USER_ID",
+      });
+    }
+
+    const parsedTransactionId = Number(transactionId);
+
+    if (
+      !Number.isSafeInteger(parsedTransactionId) ||
+      parsedTransactionId <= 0
+    ) {
+      return res.status(400).json({
+        error: "INVALID_TRANSACTION_ID",
+      });
+    }
+    const transactionResult = await pool.query(
+      `
+  SELECT id, amount, category_id
+  FROM transactions
+  WHERE id = $1
+    AND user_id = $2
+  `,
+      [parsedTransactionId, userId],
+    );
+
+    if (transactionResult.rows.length === 0) {
+      return res.status(404).json({
+        error: "TRANSACTION_NOT_FOUND",
+      });
+    }
+    const allocationResult = await pool.query(
+      `
+  SELECT COALESCE(SUM(amount), 0) AS allocated_amount
+  FROM savings_bank_allocations
+  WHERE transaction_id = $1
+    AND user_id = $2
+  `,
+      [parsedTransactionId, userId],
+    );
+    const bankAmount = Number(transactionResult.rows[0].amount);
+
+    const allocatedAmount = Number(allocationResult.rows[0].allocated_amount);
+
+    const availableAmount = Math.max(
+      0,
+      Math.round(Math.abs(bankAmount) * 100) / 100 -
+        Math.round(allocatedAmount * 100) / 100,
+    );
+    return res.json({
+      transaction_id: parsedTransactionId,
+      bank_amount: bankAmount,
+      allocated_amount: allocatedAmount,
+      available_amount: availableAmount,
+    });
+  } catch (error) {
+    console.error("Error fetching available savings allocation:", error);
+
+    return res.status(500).json({
+      error: "INTERNAL_SERVER_ERROR",
+    });
+  }
+});
+
 // POST / api/savings/allocationns
 
 router.post("/", async (req, res) => {

@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { pool } from "../lib/db";
 import { generateColor } from "../utils/generateColor";
+import { previewCategory } from "../services/categories/resolveCategory";
 
 const router = Router();
 
@@ -63,3 +64,33 @@ router.post("/", async (req, res) => {
 });
 
 export default router;
+// POST /api/categories/preview
+router.post("/preview", async (req, res) => {
+  try {
+    const { userId, merchant, description, amount } = req.body;
+
+    if (
+      typeof userId !== "string" ||
+      !userId.trim() ||
+      typeof merchant !== "string" ||
+      !merchant.trim() ||
+      typeof description !== "string" ||
+      typeof amount !== "number" ||
+      !Number.isFinite(amount)
+    ) {
+      return res.status(400).json({
+        error: "INVALID_PREVIEW_DATA",
+      });
+    }
+
+    const result = await previewCategory(userId, merchant, description, amount);
+
+    return res.json(result);
+  } catch (error) {
+    console.error("Category preview failed:", error);
+
+    return res.status(500).json({
+      error: "CATEGORY_PREVIEW_FAILED",
+    });
+  }
+});
